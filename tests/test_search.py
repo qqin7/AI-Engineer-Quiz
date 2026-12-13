@@ -155,3 +155,25 @@ def test_edits_refresh_list_and_export(catalog):
     check(False, include_tag=tag)
     row, = check(True, q="Newpier", exclude_tag=tag)
     assert json.loads(row["tags"]) == []
+
+
+def test_csv_beyond_default_page_and_buffer(catalog):
+    from keepstack import ingest
+
+    client, _, _ = catalog
+    ids = []
+    for index in range(65):
+        asset = ingest.ingest_stream(
+            io.BytesIO(f"manifest {index}".encode()), f"manifest-{index}.txt",
+            title=f"Breakwater {index}", run_ai=False,
+        )
+        ids.append(asset["uuid"])
+    # 一个大字段跨过输出缓冲阈值，后续记录仍需完整导出。
+    description = "海" * 65536
+    assert client.patch(f"{LIST}/{ids[0]}", json={"description": description}).is_success
+    params = dict(q="Breakwater", sort="oldest")
+    page = client.get(LIST, params=params).json()
+    assert len(page["items"]) == 60 and page["total"] == 65
+    rows = csv_rows(client, **params)
+    assert [row["uuid"] for row in rows] == ids
+    assert rows[0]["description"] == description
