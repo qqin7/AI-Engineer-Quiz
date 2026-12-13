@@ -11,6 +11,10 @@ drill-down sidebar.
 """
 from __future__ import annotations
 
+import csv
+import io
+import json
+from itertools import groupby
 from typing import Optional
 
 from . import ai
@@ -96,6 +100,37 @@ def search(
         "facets": _facets("active"),
         "mode": mode,
     }
+
+
+CSV_FIELDS = ("uuid", "title", "description", "filename", "media_type", "tags", "created_at")
+
+
+def export_csv(**filters):
+    """按列表顺序分批写出 CSV，同一素材的标签按名称排列。"""
+    source, params, order = _matches(**filters)
+    rows = get_conn().execute(
+        f"""SELECT a.uuid, a.title, a.description, a.filename, a.media_type,
+                   a.created_at, t.name AS tag
+            FROM (SELECT a.* {source}) AS a
+            LEFT JOIN asset_tags at ON at.asset_id = a.id
+            LEFT JOIN tags t ON t.id = at.tag_id
+            ORDER BY {order}, t.name""",
+        params,
+    )
+    buffer = io.StringIO(newline="")
+    buffer.write("\ufeff")
+    writer = csv.DictWriter(buffer, fieldnames=CSV_FIELDS)
+    writer.writeheader()
+    for _, group in groupby(rows, key=lambda row: row["uuid"]):
+        first = dict(next(group))
+        tag = first.pop("tag")
+        tags = [] if tag is None else [tag, *(row["tag"] for row in group)]
+        writer.writerow({**first, "tags": json.dumps(tags, ensure_ascii=False)})
+        if buffer.tell() >= 65536:
+            yield buffer.getvalue()
+            buffer.seek(0)
+            buffer.truncate()
+    yield buffer.getvalue()
 
 
 def _semantic_search(q, media_type, status, limit, offset) -> dict:

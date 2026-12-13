@@ -1,5 +1,9 @@
 """通过 HTTP 验证素材库的组合筛选和分页。"""
+import csv
+import io
+import json
 import threading
+from urllib.parse import quote
 
 import pytest
 from fastapi.testclient import TestClient
@@ -7,7 +11,7 @@ from fastapi.testclient import TestClient
 from keepstack import db
 from keepstack.app import app
 from keepstack.config import Config, config
-from tests.seed_search import SPECIAL_TAG, seed_search
+from tests.seed_search import DESCRIPTION, SPECIAL_TAG, seed_search
 
 LIST = "/api/assets"
 
@@ -79,3 +83,75 @@ def test_time_order_across_pages(catalog, filters, sort):
 ])
 def test_invalid_paging(catalog, params):
     assert catalog[0].get(LIST, params=params).status_code == 422
+
+
+EXPORT = LIST + "/export.csv"
+
+
+def csv_rows(client, **params):
+    response = client.get(EXPORT, params=params)
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/csv")
+    assert "attachment" in response.headers["content-disposition"]
+    reader = csv.DictReader(io.StringIO(response.content.decode("utf-8-sig"), newline=""))
+    assert reader.fieldnames == [
+        "uuid", "title", "description", "filename", "media_type", "tags", "created_at",
+    ]
+    return list(reader)
+
+
+@pytest.mark.parametrize("sort", ["newest", "oldest"])
+def test_csv_matches_all_pages(catalog, filters, sort):
+    client, _, _ = catalog
+    params = dict(filters, sort=sort)
+    pages = [client.get(LIST, params=dict(params, offset=i, limit=12)).json()
+             for i in (0, 12, 24)]
+    rows = csv_rows(client, **params, limit=12, offset=12)
+    assert len(rows) == pages[0]["total"] == 27
+    assert [row["uuid"] for row in rows] == [
+        item["uuid"] for page in pages for item in page["items"]
+    ]
+    for row in rows:
+        assert row["description"] == DESCRIPTION
+        assert json.loads(row["tags"]) == ["approved", "campaign", SPECIAL_TAG]
+        assert row["media_type"] == "image"
+
+
+def test_csv_empty_and_auth(catalog):
+    client, _, _ = catalog
+    assert csv_rows(client, include_tag="unknown") == []
+    assert client.get(EXPORT, headers={"Authorization": ""}).status_code == 401
+
+
+def test_edits_refresh_list_and_export(catalog):
+    client, _, _ = catalog
+    upload = client.post(LIST, files={"files": ("notes.txt", b"meeting notes")})
+    uid = upload.json()["created"][0]["uuid"]
+    path = f"{LIST}/{uid}"
+
+    def check(present, **params):
+        expected = [uid] if present else []
+        result = client.get(LIST, params=params).json()
+        assert [item["uuid"] for item in result["items"]] == expected
+        rows = csv_rows(client, **params)
+        assert [row["uuid"] for row in rows] == expected
+        return rows
+
+    assert client.patch(path, json={"title": "Oldquay", "description": "Oldpier"}).is_success
+    check(True, q="Oldquay Oldpier")
+    changes = {"title": '新码头, "Newquay"', "description": "Newpier\n港口"}
+    assert client.patch(path, json=changes).is_success
+    check(False, q="Oldquay")
+    check(False, q="Oldpier")
+    row, = check(True, q="Newquay Newpier")
+    assert row["title"] == changes["title"] and row["description"] == changes["description"]
+    assert json.loads(row["tags"]) == []
+    tag = "Fleet/2026"
+    assert client.post(path + "/tags", json={"name": tag}).is_success
+    check(True, q="fleet", include_tag=tag)
+    check(False, q="Newpier", exclude_tag=tag)
+    assert client.delete(path + "/tags/" + quote(tag, safe="")).is_success
+    check(False, q="fleet")
+    check(False, include_tag=tag)
+    row, = check(True, q="Newpier", exclude_tag=tag)
+    assert json.loads(row["tags"]) == []
