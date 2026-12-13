@@ -2,14 +2,15 @@
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const state = { token: localStorage.getItem("keepstack_token"), user: null,
-  q: "", mode: "keyword", media: null, tag: null, sort: "newest", collection: null };
+  q: "", media: "", include: new Set(), exclude: new Set(), sort: "newest", collection: "", page: 0 };
 
 // ---------- API helper ----------
 async function api(path, opts = {}) {
   const headers = opts.headers || {};
   if (state.token) headers["Authorization"] = "Bearer " + state.token;
   if (opts.json) { headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(opts.json); }
-  const res = await fetch(path, { ...opts, headers });
+  const method = opts.method || (opts.body ? "POST" : "GET");
+  const res = await fetch(path, { ...opts, method, headers });
   if (res.status === 401) { logout(); throw new Error("unauthorised"); }
   if (!res.ok) { const t = await res.text(); throw new Error(t || res.statusText); }
   return res.headers.get("content-type")?.includes("json") ? res.json() : res;
@@ -40,7 +41,7 @@ function enterApp() {
   $("#user-label").textContent = `${state.user.username} (${state.user.role})`;
   const isAdmin = state.user.role === "admin";
   $$(".admin-only").forEach(el => el.classList.toggle("hidden", !isAdmin));
-  loadLibrary();
+  refreshLibrary();
 }
 
 // ---------- navigation ----------
@@ -49,7 +50,8 @@ $$(".nav-item").forEach(btn => btn.addEventListener("click", () => {
   const view = btn.dataset.view;
   $$(".view").forEach(v => v.classList.add("hidden"));
   $("#view-" + (view === "library" ? "library" : view)).classList.remove("hidden");
-  if (view === "library") loadLibrary();
+  if (view === "library") refreshLibrary();
+  $("#facets").classList.toggle("hidden", view !== "library");
   if (view === "collections") loadCollections();
   if (view === "dashboard") loadDashboard();
   if (view === "users") loadUsers();
@@ -57,33 +59,175 @@ $$(".nav-item").forEach(btn => btn.addEventListener("click", () => {
 }));
 
 // ---------- library / search ----------
-let searchTimer;
-$("#search").addEventListener("input", (e) => { state.q = e.target.value; clearTimeout(searchTimer); searchTimer = setTimeout(loadLibrary, 250); });
-$("#search-mode").addEventListener("change", (e) => { state.mode = e.target.value; loadLibrary(); });
-$("#sort").addEventListener("change", (e) => { state.sort = e.target.value; loadLibrary(); });
-$("#active-filter").addEventListener("click", () => { state.media = null; state.tag = null; state.collection = null; loadLibrary(); });
+const pageSize = 12;
+let searchTimer, request, choices;
+let exporting = false;
+let refreshChoices = true;
 
-async function loadLibrary() {
-  const p = new URLSearchParams({ q: state.q, sort: state.sort, mode: state.mode, limit: "120" });
-  if (state.media) p.set("media_type", state.media);
-  if (state.tag) p.set("tag", state.tag);
-  if (state.collection) p.set("collection_id", state.collection);
-  const data = await api("/api/assets?" + p.toString());
-  renderFacets(data.facets);
-  renderGrid(data.items, data.total);
-  const filt = state.media || (state.tag ? "#" + state.tag : null) || (state.collection ? "collection" : null);
-  $("#active-filter").classList.toggle("hidden", !filt);
-  if (filt) $("#active-filter").textContent = filt;
+function searchParams() {
+  const params = new URLSearchParams({ q: state.q, sort: state.sort });
+  if (state.media) params.set("media_type", state.media);
+  if (state.collection) params.set("collection_id", state.collection);
+  for (const tag of state.include) params.append("include_tag", tag);
+  for (const tag of state.exclude) params.append("exclude_tag", tag);
+  return params;
 }
 
+$("#search").addEventListener("input", e => {
+  state.q = e.target.value;
+  loadLibrary(0, 250);
+});
+for (const key of ["sort", "collection", "media"]) {
+  $("#" + key).addEventListener("change", e => {
+    state[key] = e.target.value;
+    loadLibrary();
+  });
+}
+for (const key of ["include", "exclude"]) {
+  $("#" + key).addEventListener("change", e => {
+    if (e.target.value) state[key].add(e.target.value);
+    e.target.value = "";
+    loadLibrary();
+  });
+}
+$("#prev").onclick = () => loadLibrary(state.page - 1);
+$("#next").onclick = () => loadLibrary(state.page + 1);
+$("#retry").onclick = () => loadLibrary(state.page);
+
+function renderFilters() {
+  const bar = $("#active-filters");
+  bar.replaceChildren();
+  function chip(label, remove, kind = "") {
+    const button = document.createElement("button");
+    button.className = "chip " + kind;
+    button.textContent = label;
+    button.setAttribute("aria-label", "Remove " + label);
+    button.onclick = () => { remove(); loadLibrary(); };
+    bar.append(button);
+  }
+  if (state.q.trim()) chip("Search: " + state.q, () => { state.q = $("#search").value = ""; });
+  if (state.collection) {
+    const item = choices?.collections.find(c => String(c.id) === state.collection);
+    chip("Collection: " + (item?.name || state.collection), () => { state.collection = ""; });
+  }
+  if (state.media) chip("Type: " + state.media, () => { state.media = ""; });
+  for (const tag of state.include) chip("Include: " + tag, () => state.include.delete(tag));
+  for (const tag of state.exclude) chip("Exclude: " + tag, () => state.exclude.delete(tag), "exclude");
+  if (bar.childElementCount) {
+    const clear = document.createElement("button");
+    clear.className = "btn btn-ghost";
+    clear.textContent = "Clear all";
+    clear.onclick = () => {
+      state.q = $("#search").value = "";
+      state.collection = state.media = "";
+      state.include.clear();
+      state.exclude.clear();
+      loadLibrary();
+    };
+    bar.append(clear);
+  }
+  $("#collection").value = state.collection;
+  $("#media").value = state.media;
+}
+
+function renderChoices(facets) {
+  function options(key, entries) {
+    const select = $("#" + key);
+    select.replaceChildren(select.options[0], ...entries.map(([label, value]) => new Option(label, value)));
+  }
+  options("collection", choices.collections.map(c => [c.name, c.id]));
+  options("media", facets.media_types.map(m => [m.value, m.value]));
+  for (const key of ["include", "exclude"]) {
+    options(key, choices.tags.filter(t => !state[key].has(t.name)).map(t => [t.name, t.name]));
+  }
+  renderFilters();
+  renderFacets(facets);
+}
+
+// 输入发生时立即取消旧请求，延迟只作用于新请求。
+function loadLibrary(page = 0, delay = 0) {
+  clearTimeout(searchTimer);
+  request?.abort();
+  request = new AbortController();
+  state.page = page;
+  renderFilters();
+  $("#prev").disabled = $("#next").disabled = $("#export-csv").disabled = true;
+  $("#result-title").textContent = "Loading…";
+  $("#page-info").textContent = "";
+  $("#load-error").classList.add("hidden");
+  $("#empty").classList.add("hidden");
+  $("#grid").replaceChildren();
+  searchTimer = setTimeout(fetchPage, delay, request.signal);
+}
+
+async function loadChoices(signal) {
+  if (!refreshChoices) return choices;
+  const [{ collections }, { tags }] = await Promise.all([
+    api("/api/collections", { signal }), api("/api/tags", { signal }),
+  ]);
+  return { collections, tags };
+}
+
+async function fetchPage(signal) {
+  const params = searchParams();
+  params.set("limit", pageSize);
+  params.set("offset", state.page * pageSize);
+  try {
+    const [data, options] = await Promise.all([
+      api("/api/assets?" + params, { signal }),
+      loadChoices(signal),
+    ]);
+    if (signal.aborted) return;
+    choices = options;
+    refreshChoices = false;
+    renderChoices(data.facets);
+    renderGrid(data.items, data.total);
+    const pages = Math.ceil(data.total / pageSize);
+    $("#page-info").textContent = pages ? `Page ${state.page + 1} of ${pages}` : "0 results";
+    $("#prev").disabled = state.page === 0;
+    $("#next").disabled = state.page + 1 >= pages;
+    $("#export-csv").disabled = exporting;
+  } catch {
+    if (signal.aborted) return;
+    $("#result-title").textContent = "Library";
+    $("#load-error").classList.remove("hidden");
+  }
+}
+
+function refreshLibrary() {
+  refreshChoices = true;
+  loadLibrary();
+}
+
+$("#export-csv").onclick = async e => {
+  const button = e.currentTarget;
+  exporting = button.disabled = true;
+  button.textContent = "Exporting…";
+  try {
+    const res = await api("/api/assets/export.csv?" + searchParams());
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(await res.blob());
+    link.download = "assets.csv";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  } catch {
+    toast("CSV download failed. Please try again.", "err");
+  } finally {
+    exporting = false;
+    button.disabled = !$("#page-info").textContent;
+    button.textContent = "Export all to CSV";
+  }
+};
+
 function renderGrid(items, total) {
-  $("#result-title").textContent = state.q ? `Results (${total})` : `Library (${total})`;
+  $("#result-title").textContent = $("#active-filters").childElementCount ? `Results (${total})` : `Library (${total})`;
   $("#empty").classList.toggle("hidden", items.length > 0);
   $("#grid").innerHTML = items.map(a => `
     <div class="card" data-uuid="${a.uuid}">
       <img class="thumb" loading="lazy" src="/api/assets/${a.uuid}/thumb" alt="${esc(a.alt_text || a.title)}">
       <div class="meta">
         <span class="title" title="${esc(a.title)}">${esc(a.title)}</span>
+        <time class="sub" datetime="${esc(a.created_at)}" title="${esc(a.created_at)}">${esc(a.created_at.slice(0, 10))}</time>
         <span class="sub"><span class="badge">${a.media_type}</span><span>${fmtBytes(a.size)}</span></span>
       </div>
     </div>`).join("");
@@ -91,12 +235,24 @@ function renderGrid(items, total) {
 }
 
 function renderFacets(facets) {
-  $("#facet-media").innerHTML = (facets.media_types || []).map(m =>
-    `<li class="${state.media===m.value?'active':''}" data-media="${m.value}"><span>${m.value}</span><span class="count">${m.count}</span></li>`).join("");
-  $("#facet-tags").innerHTML = (facets.tags || []).slice(0, 18).map(t =>
-    `<li class="${state.tag===t.value?'active':''}" data-tag="${esc(t.value)}"><span>${esc(t.value)}</span><span class="count">${t.count}</span></li>`).join("");
-  $$("#facet-media li").forEach(li => li.addEventListener("click", () => { state.media = state.media===li.dataset.media?null:li.dataset.media; loadLibrary(); }));
-  $$("#facet-tags li").forEach(li => li.addEventListener("click", () => { state.tag = state.tag===li.dataset.tag?null:li.dataset.tag; loadLibrary(); }));
+  function renderList(selector, entries, selected, toggle) {
+    $(selector).replaceChildren(...entries.map(({value, count}) => {
+      const li = document.createElement("li");
+      const name = document.createElement("span");
+      name.textContent = value;
+      const number = document.createElement("span");
+      number.className = "count";
+      number.textContent = count;
+      li.append(name, number);
+      li.classList.toggle("active", selected(value));
+      li.onclick = () => { toggle(value); loadLibrary(); };
+      return li;
+    }));
+  }
+  renderList("#facet-media", facets.media_types, v => state.media === v,
+    v => { state.media = state.media === v ? "" : v; });
+  renderList("#facet-tags", facets.tags.slice(0, 18), v => state.include.has(v),
+    v => state.include.has(v) ? state.include.delete(v) : state.include.add(v));
 }
 
 // ---------- asset detail drawer ----------
@@ -173,12 +329,12 @@ async function openAsset(uuid) {
     $("#tag-add")?.addEventListener("keydown", async (e) => {
       if (e.key === "Enter" && e.target.value.trim()) {
         await api("/api/assets/"+uuid+"/tags", { json: { name: e.target.value.trim() } });
-        openAsset(uuid);
+        openAsset(uuid); refreshLibrary();
       }
     });
     $$("#tag-row .rm").forEach(rm => rm.addEventListener("click", async () => {
       await api("/api/assets/"+uuid+"/tags/"+encodeURIComponent(rm.dataset.tag), { method: "DELETE" });
-      openAsset(uuid);
+      openAsset(uuid); refreshLibrary();
     }));
     $("#d-share")?.addEventListener("click", async () => {
       const r = await api("/api/shares", { json: { target_type: "asset", target_id: a.id, permission: "download" } });
@@ -189,15 +345,15 @@ async function openAsset(uuid) {
   $("#d-delete")?.addEventListener("click", async () => {
     if (!confirm("Delete this asset?")) return;
     await api("/api/assets/"+uuid, { method: "DELETE" });
-    toast("Deleted"); closeDrawer(); loadLibrary();
+    toast("Deleted"); closeDrawer(); refreshLibrary();
   });
 }
 
 // ---------- upload ----------
 const uploadModal = $("#upload-modal");
 $("#btn-upload").addEventListener("click", () => { uploadModal.classList.remove("hidden"); document.body.classList.add("modal-open"); });
-$("#upload-cancel").addEventListener("click", () => { uploadModal.classList.add("hidden"); document.body.classList.remove("modal-open"); loadLibrary(); });
-$(".modal-backdrop").addEventListener("click", () => { uploadModal.classList.add("hidden"); document.body.classList.remove("modal-open"); });
+$("#upload-cancel").addEventListener("click", () => { uploadModal.classList.add("hidden"); document.body.classList.remove("modal-open"); refreshLibrary(); });
+$(".modal-backdrop").addEventListener("click", () => $("#upload-cancel").click());
 const dz = $("#dropzone"), fileInput = $("#file-input");
 dz.addEventListener("click", () => fileInput.click());
 dz.addEventListener("dragover", e => { e.preventDefault(); dz.classList.add("drag"); });
@@ -228,11 +384,8 @@ async function loadCollections() {
     `<div class="collection-card" data-id="${c.id}"><span class="n">${esc(c.name)}</span><span class="muted">${c.asset_count} assets</span><span class="muted">${esc(c.description||"")}</span></div>`).join("")
     || '<p class="muted">No collections yet.</p>';
   $$("#collection-list .collection-card").forEach(card => card.addEventListener("click", () => {
-    state.collection = card.dataset.id; state.media = null; state.tag = null;
-    $$(".nav-item").forEach(b => b.classList.remove("active"));
-    $('.nav-item[data-view="library"]').classList.add("active");
-    $$(".view").forEach(v => v.classList.add("hidden")); $("#view-library").classList.remove("hidden");
-    loadLibrary();
+    state.collection = card.dataset.id;
+    $('.nav-item[data-view="library"]').click();
   }));
 }
 $("#btn-new-collection").addEventListener("click", async () => {
