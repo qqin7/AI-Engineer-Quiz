@@ -5,7 +5,7 @@ const state = { token: localStorage.getItem("keepstack_token"), user: null,
   q: "", media: "", include: new Set(), exclude: new Set(), sort: "newest", collection: "", page: 0 };
 
 // ---------- API helper ----------
-async function api(path, opts = {}) {
+async function api(path, { rawResponse = false, ...opts } = {}) {
   const headers = opts.headers || {};
   if (state.token) headers["Authorization"] = "Bearer " + state.token;
   if (opts.json) { headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(opts.json); }
@@ -13,6 +13,7 @@ async function api(path, opts = {}) {
   const res = await fetch(path, { ...opts, method, headers });
   if (res.status === 401) { logout(); throw new Error("unauthorised"); }
   if (!res.ok) { const t = await res.text(); throw new Error(t || res.statusText); }
+  if (rawResponse) return res;
   return res.headers.get("content-type")?.includes("json") ? res.json() : res;
 }
 
@@ -199,17 +200,21 @@ function refreshLibrary() {
   loadLibrary();
 }
 
+async function downloadFile(path, filename) {
+  const res = await api(path, { rawResponse: true });
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(await res.blob());
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
 $("#export-csv").onclick = async e => {
   const button = e.currentTarget;
   exporting = button.disabled = true;
   button.textContent = "Exporting…";
   try {
-    const res = await api("/api/assets/export.csv?" + searchParams());
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(await res.blob());
-    link.download = "assets.csv";
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    await downloadFile("/api/assets/export.csv?" + searchParams(), "assets.csv");
   } catch {
     toast("CSV download failed. Please try again.", "err");
   } finally {
@@ -281,7 +286,7 @@ async function openAsset(uuid) {
     <h2 class="detail-title">${esc(a.title)}</h2>
     <p class="muted">${a.media_type} &middot; ${a.ext?.toUpperCase()} &middot; ${fmtBytes(a.size)} ${a.width?`&middot; ${a.width}&times;${a.height}`:""}</p>
     <div class="btn-row">
-      <a class="btn" href="/api/assets/${uuid}/file" download>Download</a>
+      <button class="btn" id="d-download">Download</button>
       ${canEdit?`<button class="btn" id="d-share">Create share link</button>`:""}
       ${["admin","editor"].includes(state.user.role)?`<button class="btn btn-danger" id="d-delete">Delete</button>`:""}
     </div>
@@ -318,6 +323,19 @@ async function openAsset(uuid) {
   `;
 
   // wire detail actions
+  $("#d-download").onclick = async e => {
+    const button = e.currentTarget;
+    button.disabled = true;
+    button.textContent = "Downloading…";
+    try {
+      await downloadFile(`/api/assets/${uuid}/file`, a.filename);
+    } catch {
+      toast("File download failed. Please try again.", "err");
+    } finally {
+      button.disabled = false;
+      button.textContent = "Download";
+    }
+  };
   $$("#drawer-body .similar-strip img").forEach(img => img.addEventListener("click", () => openAsset(img.dataset.uuid)));
   if (canEdit) {
     $("#d-save")?.addEventListener("click", async () => {

@@ -97,6 +97,20 @@ async function checkLibrary(page) {
   await waitFor("result-title", "Results (1)");
   await page.click(".card");
   await page.waitForSelector("#tag-add");
+  await page.route("**/api/assets/*/file", r => r.fulfill({ status: 500 }), { times: 1 });
+  await page.click("#d-download");
+  await page.locator("#toast.err").filter({ hasText: "File download failed" }).waitFor();
+  const [original, response] = await Promise.all([
+    page.waitForEvent("download"),
+    page.waitForResponse(r => r.url().endsWith("/file")),
+    page.click("#d-download"),
+  ]);
+  assert.equal(response.status(), 200);
+  assert.equal(original.suggestedFilename(), "sample-34.txt");
+  assert.deepEqual(await readFile(await original.path()), Buffer.from("Harbor 34"));
+  const anonymous = await page.request.get(response.url());
+  assert.equal(anonymous.status(), 401);
+
   // 带路径含义的标签可以移除，素材仍留在集合和导出结果中。
   await page.fill("#tag-add", ".");
   await page.press("#tag-add", "Enter");
@@ -108,6 +122,28 @@ async function checkLibrary(page) {
   await page.click("#drawer-close");
   await waitFor("result-title", "Results (1)");
   assert.match(await download(), /sample-34\.txt/);
+
+  const manifest = Buffer.from('{\n  "sample": "harbor"\n}\n');
+  await page.click("#btn-upload");
+  await page.uncheck("#ai-toggle");
+  await page.setInputFiles("#file-input", {
+    name: "reviewmanifest.json", mimeType: "application/json", buffer: manifest,
+  });
+  await page.waitForSelector("#upload-list .ok");
+  await page.click("#upload-cancel");
+  await page.getByText("Clear all", { exact: true }).click();
+  await page.fill("#search", "reviewmanifest");
+  await waitFor("result-title", "Results (1)");
+  await page.click(".card");
+  const [manifestFile, manifestResponse] = await Promise.all([
+    page.waitForEvent("download"),
+    page.waitForResponse(r => r.url().endsWith("/file")),
+    page.click("#d-download"),
+  ]);
+  assert.equal(manifestResponse.status(), 200);
+  assert.match(manifestResponse.headers()["content-type"], /^application\/json\b/);
+  assert.equal(manifestFile.suggestedFilename(), "reviewmanifest.json");
+  assert.deepEqual(await readFile(await manifestFile.path()), manifest);
 
   assert.deepEqual(errors, []);
 }
