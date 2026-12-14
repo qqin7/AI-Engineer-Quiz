@@ -86,6 +86,54 @@ def test_invalid_paging(catalog, params):
     assert catalog[0].get(LIST, params=params).status_code == 422
 
 
+def test_list_accepts_only_active_status(catalog):
+    client, _, _ = catalog
+    active = client.get(LIST, params={"status": "active"})
+    rejected = client.get(LIST, params={"status": "deleted"})
+
+    assert active.is_success and active.json()["total"] == 34
+    assert rejected.status_code == 422
+    assert rejected.json()["detail"][0]["loc"] == ["query", "status"]
+
+
+@pytest.mark.parametrize("parameter", ["collection_id", "tag", "include_tag", "exclude_tag", "sort"])
+def test_semantic_query_rejects_unsupported_filters(catalog, parameter):
+    client, collection_id, _ = catalog
+    values = {
+        "collection_id": collection_id, "tag": "approved", "include_tag": "missing",
+        "exclude_tag": "internal", "sort": "newest",
+    }
+    response = client.get(LIST, params={
+        "q": "harbor", "mode": "semantic", parameter: values[parameter],
+    })
+
+    assert response.status_code == 422
+    assert parameter in response.json()["detail"]
+
+
+def test_semantic_query_keeps_media_type_and_paging(catalog):
+    client, _, _ = catalog
+    params = dict(q="harbor", mode="semantic", media_type="document", limit=1)
+    response = client.get(LIST, params=params)
+    next_page = client.get(LIST, params=dict(params, offset=1))
+
+    assert response.is_success
+    assert response.json()["mode"] == "semantic"
+    item, = response.json()["items"]
+    assert item["filename"] == "sample-34.txt"
+    assert next_page.is_success and next_page.json()["items"] == []
+
+
+def test_collection_count_matches_active_library_results(catalog):
+    client, collection_id, _ = catalog
+    collections = client.get("/api/collections").json()["collections"]
+    collection, = collections
+    results = client.get(LIST, params={"collection_id": collection_id}).json()
+
+    assert collection["id"] == collection_id
+    assert collection["asset_count"] == results["total"] == 33
+
+
 EXPORT = LIST + "/export.csv"
 
 

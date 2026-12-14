@@ -188,12 +188,21 @@ def asset_filters(
 
 @app.get("/api/assets")
 def list_assets(
+    request: Request,
     filters: dict = Depends(asset_filters),
     mode: Literal["keyword", "semantic"] = "keyword",
+    status: Literal["active"] = "active",
     limit: int = Query(60, ge=1, le=200),
     offset: int = Query(0, ge=0, le=2**63 - 1),
     user: dict = Depends(require_user),
 ):
+    if mode == "semantic" and filters["q"].strip():
+        unsupported = [
+            key for key in ("collection_id", "tag", "include_tag", "exclude_tag", "sort")
+            if key in request.query_params
+        ]
+        if unsupported:
+            raise HTTPException(422, "Semantic search does not support: " + ", ".join(unsupported))
     return search.search(**filters, mode=mode, limit=limit, offset=offset)
 
 
@@ -403,8 +412,13 @@ def list_tags(user: dict = Depends(require_user)):
 @app.get("/api/collections")
 def list_collections(user: dict = Depends(require_user)):
     rows = get_conn().execute(
-        "SELECT c.*, (SELECT COUNT(*) FROM collection_assets ca WHERE ca.collection_id = c.id) AS asset_count "
-        "FROM collections c ORDER BY c.name").fetchall()
+        """SELECT c.*, (
+               SELECT COUNT(*)
+               FROM collection_assets ca
+               JOIN assets a ON a.id = ca.asset_id
+               WHERE ca.collection_id = c.id AND a.status = 'active'
+           ) AS asset_count
+           FROM collections c ORDER BY c.name""").fetchall()
     return {"collections": [dict(r) for r in rows]}
 
 

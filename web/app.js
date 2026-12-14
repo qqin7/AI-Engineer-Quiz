@@ -385,6 +385,9 @@ async function loadCollections() {
     || '<p class="muted">No collections yet.</p>';
   $$("#collection-list .collection-card").forEach(card => card.addEventListener("click", () => {
     state.collection = card.dataset.id;
+    state.media = "";
+    state.include.clear();
+    state.exclude.clear();
     $('.nav-item[data-view="library"]').click();
   }));
 }
