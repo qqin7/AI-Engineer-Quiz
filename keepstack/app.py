@@ -217,7 +217,7 @@ def asset_detail(uuid: str, user: dict = Depends(require_user)):
     a = _get_asset_or_404(uuid)
     conn = get_conn()
     tags = [dict(r) for r in conn.execute(
-        "SELECT t.name, at.source, at.confidence FROM tags t "
+        "SELECT t.id, t.name, at.source, at.confidence FROM tags t "
         "JOIN asset_tags at ON at.tag_id = t.id WHERE at.asset_id = ? ORDER BY t.name",
         (a["id"],))]
     versions = [dict(r) for r in conn.execute(
@@ -252,7 +252,7 @@ def update_asset(uuid: str, request: Request, body: dict = Body(...),
         vals.extend([now_iso(), a["id"]])
         with transaction() as conn:
             conn.execute(f"UPDATE assets SET {', '.join(sets)} WHERE id = ?", vals)
-        ingest.reindex_fts(a["id"])
+            ingest.reindex_fts(a["id"], conn=conn)
         ingest.reindex_embedding(a["id"])
         log("asset.update", user=user, target_type="asset", target_id=uuid,
             detail=",".join(body.keys()), ip=client_ip(request))
@@ -316,20 +316,34 @@ def add_tag(uuid: str, request: Request, body: dict = Body(...),
         tid = conn.execute("SELECT id FROM tags WHERE name = ?", (name,)).fetchone()["id"]
         conn.execute("INSERT OR IGNORE INTO asset_tags (asset_id, tag_id, source) VALUES (?,?,?)",
                      (a["id"], tid, "manual"))
-    ingest.reindex_fts(a["id"])
+        ingest.reindex_fts(a["id"], conn=conn)
     ingest.reindex_embedding(a["id"])
     log("tag.add", user=user, target_type="asset", target_id=uuid, detail=name)
+    return {"ok": True}
+
+
+def _remove_asset_tag(asset_id: int, tag_id: int) -> None:
+    with transaction() as conn:
+        deleted = conn.execute(
+            "DELETE FROM asset_tags WHERE asset_id = ? AND tag_id = ?", (asset_id, tag_id))
+        if deleted.rowcount:
+            ingest.reindex_fts(asset_id, conn=conn)
+
+
+@app.delete("/api/assets/{uuid}/tags")
+def remove_tag_by_id(uuid: str, tag_id: int = Query(ge=1, le=2**63 - 1),
+                     user: dict = Depends(require_role("contributor"))):
+    a = _get_asset_or_404(uuid)
+    _remove_asset_tag(a["id"], tag_id)
     return {"ok": True}
 
 
 @app.delete("/api/assets/{uuid}/tags/{name:path}")
 def remove_tag(uuid: str, name: str, user: dict = Depends(require_role("contributor"))):
     a = _get_asset_or_404(uuid)
-    with transaction() as conn:
-        conn.execute(
-            "DELETE FROM asset_tags WHERE asset_id = ? AND tag_id = "
-            "(SELECT id FROM tags WHERE name = ?)", (a["id"], name.lower()))
-    ingest.reindex_fts(a["id"])
+    tag = get_conn().execute("SELECT id FROM tags WHERE name = ?", (name.lower(),)).fetchone()
+    if tag:
+        _remove_asset_tag(a["id"], tag["id"])
     return {"ok": True}
 
 
@@ -637,7 +651,7 @@ def set_custom_value(uuid: str, field_id: int, body: dict = Body(...),
             "INSERT INTO asset_custom_values (asset_id, field_id, value) VALUES (?,?,?) "
             "ON CONFLICT(asset_id, field_id) DO UPDATE SET value = excluded.value",
             (a["id"], field_id, body.get("value")))
-    ingest.reindex_fts(a["id"])
+        ingest.reindex_fts(a["id"], conn=conn)
     return {"ok": True}
 
 

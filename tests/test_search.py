@@ -3,12 +3,13 @@ import csv
 import io
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
 import pytest
 from fastapi.testclient import TestClient
 
-from keepstack import db
+from keepstack import db, ingest
 from keepstack.app import app
 from keepstack.config import Config, config
 from tests.seed_search import DESCRIPTION, SPECIAL_TAG, seed_search
@@ -157,8 +158,63 @@ def test_edits_refresh_list_and_export(catalog):
     assert json.loads(row["tags"]) == []
 
 
+def test_asset_edit_and_fts_become_visible_in_one_commit(catalog, monkeypatch):
+    client, _, _ = catalog
+    asset = ingest.ingest_stream(io.BytesIO(b"review draft"), "review-draft.txt",
+                                 title="OriginalQuay", run_ai=False)
+    path = f"{LIST}/{asset['uuid']}"
+    indexing = threading.Event()
+    resume = threading.Event()
+    metadata_text = ingest.metadata.metadata_text
+
+    def pause_indexing(raw_metadata):
+        indexing.set()
+        if not resume.wait(timeout=10):
+            raise TimeoutError("等待检查编辑提交状态")
+        return metadata_text(raw_metadata)
+
+    monkeypatch.setattr(ingest.metadata, "metadata_text", pause_indexing)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        update = pool.submit(client.patch, path, json={"title": "UpdatedPier"})
+        try:
+            assert indexing.wait(timeout=10)
+            before = client.get(path).json()["asset"]["title"]
+            rows_before = csv_rows(client, q="OriginalQuay")
+        finally:
+            resume.set()
+        response = update.result(timeout=10)
+
+    assert response.is_success
+    assert before == "OriginalQuay"
+    assert [row["title"] for row in rows_before] == ["OriginalQuay"]
+    assert client.get(LIST, params={"q": "OriginalQuay"}).json()["total"] == 0
+    result = client.get(LIST, params={"q": "UpdatedPier"}).json()
+    assert [item["uuid"] for item in result["items"]] == [asset["uuid"]]
+    assert [row["title"] for row in csv_rows(client, q="UpdatedPier")] == ["UpdatedPier"]
+
+
+def test_delete_tag_by_id_updates_search_and_preserves_asset(catalog):
+    client, _, _ = catalog
+    asset = ingest.ingest_stream(io.BytesIO(b"review tagged"), "review-tagged.txt",
+                                 title="ReviewMarker", run_ai=False)
+    path = f"{LIST}/{asset['uuid']}"
+    assert client.post(path + "/tags", json={"name": "Quay/Schedule"}).is_success
+    tag, = client.get(path).json()["tags"]
+    assert client.get(LIST, params={"q": "Schedule"}).json()["total"] == 1
+
+    assert "id" in tag
+    response = client.delete(path + "/tags", params={"tag_id": tag["id"]})
+
+    assert response.is_success
+    detail = client.get(path).json()
+    assert detail["asset"]["status"] == "active"
+    assert detail["tags"] == []
+    assert client.get(LIST, params={"q": "Schedule"}).json()["total"] == 0
+    assert csv_rows(client, include_tag="Quay/Schedule") == []
+    assert [row["uuid"] for row in csv_rows(client, q="ReviewMarker")] == [asset["uuid"]]
+
+
 def test_csv_beyond_default_page_and_buffer(catalog):
-    from keepstack import ingest
 
     client, _, _ = catalog
     ids = []

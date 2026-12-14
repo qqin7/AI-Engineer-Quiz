@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import uuid as uuidlib
+from sqlite3 import Connection
 from typing import BinaryIO, Optional
 
 from . import ai, metadata, ocr, storage, thumbnails
@@ -32,9 +33,15 @@ def _set_tags(conn, asset_id: int, tags: list[tuple[str, float]], source: str) -
         )
 
 
-def reindex_fts(asset_id: int) -> None:
-    """Rebuild the FTS row for an asset from its current state."""
-    conn = get_conn()
+def reindex_fts(asset_id: int, *, conn: Connection | None = None) -> None:
+    """重建全文索引。传入连接时由调用方提交素材和索引。"""
+    if conn is None:
+        with transaction() as conn:
+            # 独立重建先取得写事务，使读取素材和写入索引使用同一版本。
+            conn.execute("BEGIN IMMEDIATE")
+            reindex_fts(asset_id, conn=conn)
+        return
+
     a = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
     if not a:
         return
@@ -61,7 +68,6 @@ def reindex_fts(asset_id: int) -> None:
             a["filename"] or "", " ".join(tags), meta_text, " ".join(custom),
         ),
     )
-    conn.commit()
 
 
 def reindex_embedding(asset_id: int) -> None:

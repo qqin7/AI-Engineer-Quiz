@@ -82,8 +82,22 @@ async function checkLibrary(page) {
   await page.click('.nav-item[data-view="collections"]');
   await page.click(".collection-card");
   await waitFor("result-title", "Results (33)");
+  await page.selectOption("#media", "document");
+  await waitFor("result-title", "Results (1)");
   await page.click(".card");
   await page.waitForSelector("#tag-add");
+  // 带路径含义的标签可以移除，素材仍留在集合和导出结果中。
+  await page.fill("#tag-add", ".");
+  await page.press("#tag-add", "Enter");
+  const dotTag = page.locator("#tag-row .tag").filter({ hasText: /^\.\u00d7$/ });
+  await dotTag.locator(".rm").click();
+  await dotTag.waitFor({ state: "detached" });
+  await page.waitForSelector("#tag-add");
+  assert.equal(await dotTag.count(), 0);
+  await page.click("#drawer-close");
+  await waitFor("result-title", "Results (1)");
+  assert.match(await download(), /sample-34\.txt/);
+
   assert.deepEqual(errors, []);
 }
 

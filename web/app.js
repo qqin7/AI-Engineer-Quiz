@@ -299,7 +299,7 @@ async function openAsset(uuid) {
 
     <div class="detail-section"><h4>Tags</h4>
       <div class="tag-row" id="tag-row">
-        ${d.tags.map(t => `<span class="tag ${t.source==='ai'?'ai':''}">${esc(t.name)}${canEdit?`<span class="rm" data-tag="${esc(t.name)}">&times;</span>`:""}</span>`).join("")}
+        ${d.tags.map(t => `<span class="tag ${t.source==='ai'?'ai':''}">${esc(t.name)}${canEdit?`<span class="rm" data-tag-id="${t.id}">&times;</span>`:""}</span>`).join("")}
         ${canEdit?`<input class="tag-add" id="tag-add" placeholder="+ add tag">`:""}
       </div></div>
 
@@ -333,7 +333,7 @@ async function openAsset(uuid) {
       }
     });
     $$("#tag-row .rm").forEach(rm => rm.addEventListener("click", async () => {
-      await api("/api/assets/"+uuid+"/tags/"+encodeURIComponent(rm.dataset.tag), { method: "DELETE" });
+      await api(`/api/assets/${uuid}/tags?tag_id=${rm.dataset.tagId}`, { method: "DELETE" });
       openAsset(uuid); refreshLibrary();
     }));
     $("#d-share")?.addEventListener("click", async () => {
